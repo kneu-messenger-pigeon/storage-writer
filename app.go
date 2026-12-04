@@ -45,14 +45,12 @@ func runApp(out io.Writer) error {
 		newLessonExistChecker(redisClient),
 	)
 
-	scoreWriter := &ScoreWriter{
-		scoresChangesFeedWriter: scoresChangesFeedWriter,
-	}
-
+	// Each connector gets its own writer: KafkaToRedisConnector.execute calls writer.setRedis from the
+	// connector goroutine, so a writer shared by two connectors would be written concurrently (data race).
 	scoreConnector1 := &KafkaToRedisConnector{
 		out:    out,
 		redis:  redisClient,
-		writer: scoreWriter,
+		writer: &ScoreWriter{scoresChangesFeedWriter: scoresChangesFeedWriter},
 		reader: kafka.NewReader(
 			kafka.ReaderConfig{
 				Brokers:     []string{config.kafkaHost},
@@ -73,7 +71,7 @@ func runApp(out io.Writer) error {
 	scoreConnector2 := &KafkaToRedisConnector{
 		out:    out,
 		redis:  redisClient,
-		writer: scoreWriter,
+		writer: &ScoreWriter{scoresChangesFeedWriter: scoresChangesFeedWriter},
 		reader: kafka.NewReader(
 			kafka.ReaderConfig{
 				Brokers:     []string{config.kafkaHost},
@@ -91,12 +89,10 @@ func runApp(out io.Writer) error {
 		),
 	}
 
-	lessonWriter := &LessonWriter{}
-
 	lessonConnector1 := &KafkaToRedisConnector{
 		out:    out,
 		redis:  redisClient,
-		writer: lessonWriter,
+		writer: &LessonWriter{},
 		reader: kafka.NewReader(
 			kafka.ReaderConfig{
 				Brokers:     []string{config.kafkaHost},
@@ -117,7 +113,7 @@ func runApp(out io.Writer) error {
 	lessonConnector2 := &KafkaToRedisConnector{
 		out:    out,
 		redis:  redisClient,
-		writer: lessonWriter,
+		writer: &LessonWriter{},
 		reader: kafka.NewReader(
 			kafka.ReaderConfig{
 				Brokers:     []string{config.kafkaHost},
