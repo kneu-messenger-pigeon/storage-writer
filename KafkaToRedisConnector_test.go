@@ -146,7 +146,8 @@ func TestKafkaToRedisConnector(t *testing.T) {
 		wg := sync.WaitGroup{}
 		wg.Add(1)
 
-		ctx, _ := context.WithTimeout(context.Background(), time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+		defer cancel()
 		connector.execute(ctx, &wg)
 
 		assert.NoError(t, redisMock.ExpectationsWereMet())
