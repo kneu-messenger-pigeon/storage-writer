@@ -66,19 +66,26 @@ func (writer *ScoresChangesFeedWriter) execute(ctx context.Context) {
 }
 
 func (writer *ScoresChangesFeedWriter) writeEvents() {
-	if len(writer.readyQueue.queue) == 0 {
+	// addToQueue appends to the ready queue from the connector goroutines, so read it under the lock.
+	// Appends never touch the first queueLength elements and only this goroutine removes them,
+	// so the snapshot stays valid after unlocking.
+	writer.readyQueue.mutex.Lock()
+	queue := writer.readyQueue.queue
+	writer.readyQueue.mutex.Unlock()
+
+	queueLength := len(queue)
+	if queueLength == 0 {
 		return
 	}
 
-	fmt.Fprintf(writer.out, "Write %d score changes into scores changed feed... \n", len(writer.readyQueue.queue))
+	fmt.Fprintf(writer.out, "Write %d score changes into scores changed feed... \n", queueLength)
 
 	var payload []byte
-	queueLength := len(writer.readyQueue.queue)
 	messages := make([]kafka.Message, queueLength)
 	for i := 0; i < queueLength; i++ {
-		payload, _ = json.Marshal(writer.readyQueue.queue[i])
+		payload, _ = json.Marshal(queue[i])
 		messages[i] = kafka.Message{
-			Key:   writer.readyQueue.queue[i].GetMessageKey(),
+			Key:   queue[i].GetMessageKey(),
 			Value: payload,
 		}
 	}
@@ -98,6 +105,11 @@ func (writer *ScoresChangesFeedWriter) isEventReady(event *events.ScoreChangedEv
 }
 
 func (writer *ScoresChangesFeedWriter) checkWaiting(force bool) {
+	// addToQueue appends to the waiting queue from the connector goroutines,
+	// so hold its lock while the queue is scanned and compacted.
+	writer.waitingQueue.mutex.Lock()
+	defer writer.waitingQueue.mutex.Unlock()
+
 	if len(writer.waitingQueue.queue) == 0 {
 		return
 	}
@@ -129,7 +141,8 @@ func (writer *ScoresChangesFeedWriter) checkWaiting(force bool) {
 	}
 
 	if lastNullIndex >= 0 {
-		writer.waitingQueue.sliceLeft(lastNullIndex + 1)
+		// sliceLeft would lock the mutex that is already held here
+		writer.waitingQueue.queue = writer.waitingQueue.queue[lastNullIndex+1:]
 	}
 }
 

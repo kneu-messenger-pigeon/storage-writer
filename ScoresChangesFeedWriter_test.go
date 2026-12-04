@@ -10,7 +10,6 @@ import (
 	"github.com/segmentio/kafka-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
-	"runtime"
 	"testing"
 	"time"
 )
@@ -91,6 +90,7 @@ func TestScoresChangesFeedWriter(t *testing.T) {
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
 		receivedEvents := make(chan events.ScoreChangedEvent, 5)
 
@@ -113,73 +113,95 @@ func TestScoresChangesFeedWriter(t *testing.T) {
 			expectedEvent.DisciplineId, expectedEvent.LessonId,
 		).Return(true)
 
-		scoresChangesFeedWriter := NewScoresChangesFeedWriter(out, writer, lessonExistChecker)
-		scoresChangesFeedWriter.checkInterval = time.Millisecond * 300
-
-		go scoresChangesFeedWriter.execute(ctx)
-		runtime.Gosched()
-		time.Sleep(time.Millisecond * 3)
-
-		scoresChangesFeedWriter.addToQueue(expectedEvent.ScoreEvent, expectedEvent.Previous)
-
-		// should not be written to Kafka
+		// should not be written to Kafka while the writer is running: its lesson does not exist
 		notExistsLessonScoreEvent := events.ScoreEvent{
 			LessonId:  112233,
 			UpdatedAt: time.Date(2024, time.Month(3), 5, 14, 30, 40, 0, time.Local),
 			SyncedAt:  time.Now().UTC(),
 		}
 
-		notExistsLessonExists := false
+		// receives a value when the lesson of notExistsLessonScoreEvent is checked (if the previous one is consumed)
+		notExistsLessonChecked := make(chan struct{}, 1)
 		if withWaiting {
 			lessonExistChecker.On(
 				"Exists",
 				notExistsLessonScoreEvent.Year, notExistsLessonScoreEvent.Semester,
 				notExistsLessonScoreEvent.DisciplineId, notExistsLessonScoreEvent.LessonId,
 			).Return(func(year int, semester uint8, disciplineId uint, lessonId uint) bool {
-				return notExistsLessonExists
+				select {
+				case notExistsLessonChecked <- struct{}{}:
+				default:
+				}
+				return false
 			})
+		}
 
+		scoresChangesFeedWriter := NewScoresChangesFeedWriter(out, writer, lessonExistChecker)
+		scoresChangesFeedWriter.checkInterval = time.Millisecond * 10
+
+		executeDone := make(chan struct{})
+		go func() {
+			scoresChangesFeedWriter.execute(ctx)
+			close(executeDone)
+		}()
+
+		scoresChangesFeedWriter.addToQueue(expectedEvent.ScoreEvent, expectedEvent.Previous)
+		if withWaiting {
 			scoresChangesFeedWriter.addToQueue(notExistsLessonScoreEvent, events.ScoreValue{})
 		}
 
-		runtime.Gosched()
-		time.Sleep(scoresChangesFeedWriter.checkInterval)
-		if withWaiting {
-			assert.Equal(t, 1, len(scoresChangesFeedWriter.waitingQueue.queue))
-		} else {
-			assert.Empty(t, len(scoresChangesFeedWriter.waitingQueue.queue))
-		}
-		assert.Empty(t, len(scoresChangesFeedWriter.readyQueue.queue))
+		// Timeouts only guard against a hang: every wait below is for an event that must happen.
+		timeout := time.After(time.Second * 10)
 
-		writer.AssertNumberOfCalls(t, "WriteMessages", 1)
-
-		receiveTimeout, receiveTimeoutCancel := context.WithTimeout(context.Background(), time.Second)
-		defer receiveTimeoutCancel()
+		// the ready event is written by a periodic check, while the writer is running
 		var firstReceivedEvent events.ScoreChangedEvent
 		select {
-		case <-receiveTimeout.Done():
-			t.Fatal("timeout")
+		case <-timeout:
+			t.Fatal("timeout waiting for the first event")
 		case firstReceivedEvent = <-receivedEvents:
 		}
-
 		assert.Equal(t, expectedEvent, firstReceivedEvent)
 
-		cancel()
-		runtime.Gosched()
-
 		if withWaiting {
-			notExistsLessonExists = true
+			// drop the signal of the check made by addToQueue, then wait for a periodic check that started
+			// after the first event was received, so the iteration that wrote it has completed
+			<-notExistsLessonChecked
+			select {
+			case <-timeout:
+				t.Fatal("timeout waiting for a periodic check of the waiting event")
+			case <-notExistsLessonChecked:
+			}
+
+			assert.Equal(t, 1, lockedQueueLen(&scoresChangesFeedWriter.waitingQueue))
+			assert.Equal(t, 0, lockedQueueLen(&scoresChangesFeedWriter.readyQueue))
+			writer.AssertNumberOfCalls(t, "WriteMessages", 1)
+		}
+
+		// stopping the writer flushes the waiting event even though its lesson still does not exist
+		cancel()
+		select {
+		case <-timeout:
+			t.Fatal("timeout waiting for the writer to stop")
+		case <-executeDone:
+		}
+
+		expectedCalls := 1
+		if withWaiting {
+			expectedCalls = 2
+
 			var secondReceivedEvent events.ScoreChangedEvent
 			select {
-			case <-receiveTimeout.Done():
-				t.Fatal("timeout")
 			case secondReceivedEvent = <-receivedEvents:
+			default:
+				t.Fatal("the waiting event is not written on stop")
 			}
 			assert.Equal(t, notExistsLessonScoreEvent, secondReceivedEvent.ScoreEvent)
 		}
 
-		runtime.Gosched()
-		time.Sleep(scoresChangesFeedWriter.checkInterval)
+		assert.Empty(t, receivedEvents)
+		assert.Empty(t, scoresChangesFeedWriter.waitingQueue.queue)
+		assert.Empty(t, scoresChangesFeedWriter.readyQueue.queue)
+		writer.AssertNumberOfCalls(t, "WriteMessages", expectedCalls)
 	}
 
 	t.Run("writeFeed-without-waiting", func(t *testing.T) {
@@ -255,4 +277,12 @@ func TestScoresChangesFeedWriter(t *testing.T) {
 		assert.Equal(t, 1, len(savedQueue))
 		assert.Equal(t, expectedEvent, *savedQueue[0])
 	})
+}
+
+// lockedQueueLen reads the queue length under its lock, for use while ScoresChangesFeedWriter.execute is running.
+func lockedQueueLen(queue *eventQueueMutex) int {
+	queue.mutex.Lock()
+	defer queue.mutex.Unlock()
+
+	return len(queue.queue)
 }

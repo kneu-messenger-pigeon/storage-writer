@@ -7,9 +7,9 @@ import (
 	victoriaMetricsInit "github.com/kneu-messenger-pigeon/victoria-metrics-init"
 	"github.com/stretchr/testify/assert"
 	"os"
-	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -25,47 +25,37 @@ func TestRunApp(t *testing.T) {
 		_ = os.Setenv("REDIS_DSN", expectedConfig.redisDsn)
 		_ = os.Setenv("KAFKA_TIMEOUT", strconv.Itoa(int(expectedConfig.kafkaTimeout.Seconds())))
 
-		var out bytes.Buffer
+		// runApp writes to out from every connector goroutine, so out must be safe for concurrent use.
+		out := newSyncBuffer()
 
-		running := true
-		var appErr error
+		appDone := make(chan error, 1)
 		go func() {
-			appErr = runApp(&out)
-			running = false
+			appDone <- runApp(out)
 		}()
 
-		runtime.Gosched()
-
-		expectedStartedMessageCount := ConnectorPoolSize + 2
-		maxEndTime := time.Now().Add(time.Second * 30)
-
-		ticker := time.NewTicker(time.Second)
-		for _ = range ticker.C {
-			if !running {
-				break
-			}
-
-			if time.Now().After(maxEndTime) {
-				break
-			}
-
-			if strings.Count(out.String(), "connector started") >= expectedStartedMessageCount {
-				break
-			}
-
-			if strings.Contains(out.String(), "error") || strings.Contains(out.String(), "fail") || strings.Contains(out.String(), "fatal") {
-				fmt.Println("found error")
-				break
+		// Every connector prints "connector started" once. They are started by EventLoop.execute
+		// after it subscribes to SIGINT, so once all of them are printed the signal is safe to send.
+		startTimeout := time.After(time.Second * 30)
+		for strings.Count(out.String(), "connector started") < ConnectorPoolSize {
+			select {
+			case <-out.written:
+			case err := <-appDone:
+				t.Fatalf("runApp returned before all connectors started (err: %v), output:\n%s", err, out.String())
+			case <-startTimeout:
+				t.Fatalf("connectors are not started, output:\n%s", out.String())
 			}
 		}
-		ticker.Stop()
 
 		_ = syscall.Kill(syscall.Getpid(), syscall.SIGINT)
-		runtime.Gosched()
-		time.Sleep(time.Second)
+
+		var appErr error
+		select {
+		case appErr = <-appDone:
+		case <-time.After(time.Second * 30):
+			t.Fatalf("runApp has not returned after SIGINT, output:\n%s", out.String())
+		}
 
 		assert.NoError(t, appErr)
-		runtime.Gosched()
 
 		outputString := out.String()
 		fmt.Println(outputString)
@@ -76,7 +66,6 @@ func TestRunApp(t *testing.T) {
 		assert.Contains(t, outputString, "*main.ScoreWriter connector started")
 		assert.Equal(t, 2, strings.Count(outputString, "*main.LessonWriter connector started"))
 		assert.Equal(t, 2, strings.Count(outputString, "*main.ScoreWriter connector started"))
-		assert.False(t, running)
 
 		assert.Equal(t, "storage-writer", victoriaMetricsInit.LastInstance)
 	})
@@ -154,4 +143,36 @@ func TestHandleExitError(t *testing.T) {
 			}
 		}
 	})
+}
+
+// syncBuffer is a bytes.Buffer that is safe for concurrent use.
+// written receives a value after each Write, so a reader can wait for new output without polling.
+type syncBuffer struct {
+	mutex   sync.Mutex
+	buffer  bytes.Buffer
+	written chan struct{}
+}
+
+func newSyncBuffer() *syncBuffer {
+	return &syncBuffer{written: make(chan struct{}, 1)}
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+
+	n, err := b.buffer.Write(p)
+	select {
+	case b.written <- struct{}{}:
+	default:
+	}
+
+	return n, err
+}
+
+func (b *syncBuffer) String() string {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+
+	return b.buffer.String()
 }
