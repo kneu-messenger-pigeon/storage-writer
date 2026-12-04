@@ -30,10 +30,12 @@ func TestScoresChangesFeedWriterAddToQueue(t *testing.T) {
 		scoresChangesFeedWriter := ScoresChangesFeedWriter{
 			lessonExistChecker: lessonExistChecker,
 		}
+		// the counter is a package-level metric: check the increment, not the absolute value (go test -count > 1)
+		countBefore := realtimeScoresChangesCount.Get()
 		scoresChangesFeedWriter.addToQueue(scoreEvent, events.ScoreValue{})
 
 		assert.Equal(t, 1, len(scoresChangesFeedWriter.readyQueue.queue))
-		assert.Equal(t, uint64(1), realtimeScoresChangesCount.Get())
+		assert.Equal(t, countBefore+1, realtimeScoresChangesCount.Get())
 	})
 
 	t.Run("sourceSecondary", func(t *testing.T) {
@@ -51,10 +53,12 @@ func TestScoresChangesFeedWriterAddToQueue(t *testing.T) {
 		scoresChangesFeedWriter := ScoresChangesFeedWriter{
 			lessonExistChecker: lessonExistChecker,
 		}
+		// the counter is a package-level metric: check the increment, not the absolute value (go test -count > 1)
+		countBefore := secondaryScoresChangesCount.Get()
 		scoresChangesFeedWriter.addToQueue(scoreEvent, events.ScoreValue{})
 
 		assert.Equal(t, 1, len(scoresChangesFeedWriter.readyQueue.queue))
-		assert.Equal(t, uint64(1), secondaryScoresChangesCount.Get())
+		assert.Equal(t, countBefore+1, secondaryScoresChangesCount.Get())
 	})
 }
 
